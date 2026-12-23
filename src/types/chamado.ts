@@ -20,6 +20,7 @@ export interface Chamado {
   kong_request_id: string | null;
   resumo_ia: string;
   historico_chat: ChatMessage[];
+  historico_assistente_admin?: ChatMessage[];
   status: ChamadoStatus;
   resposta_oficial: string | null;
   respondido_em: string | null;

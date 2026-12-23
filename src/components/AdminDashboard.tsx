@@ -16,16 +16,26 @@ import {
   LogOut,
   Mail,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
+  Send,
   Shield,
   Sparkles,
   User,
+  Wrench,
 } from "lucide-react";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
-import type { Chamado, ChamadoStatus } from "@/types/chamado";
+import type { Chamado, ChamadoStatus, ChatMessage } from "@/types/chamado";
 
 const STATUS_OPTIONS: ChamadoStatus[] = ["Aberto", "Em Análise", "Resolvido"];
+
+const ADMIN_COPILOT_CHIPS = [
+  "Detalhar o que verificar no CAD Configurações",
+  "Como investigar esse caso no Kong/Barramento?",
+  "Quais verificações fazer no certificado/mTLS?",
+  "O que devo solicitar ao integrador se faltar informação?",
+];
 
 function formatDateBR(iso: string | null): string {
   if (!iso) return "-";
@@ -78,6 +88,12 @@ export function AdminDashboard() {
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  // Assistente N2 interno (sugestão de resolução + chat interativo salvo no Supabase)
+  const [assistantMessages, setAssistantMessages] = useState<ChatMessage[]>([]);
+  const [assistantInput, setAssistantInput] = useState("");
+  const [assistantStreaming, setAssistantStreaming] = useState(false);
+  const [assistantError, setAssistantError] = useState<string | null>(null);
 
   const selectedChamado =
     chamados.find((c) => c.id === selectedId) || chamados[0] || null;
@@ -136,6 +152,13 @@ export function AdminDashboard() {
       setEditResposta(selectedChamado.resposta_oficial || "");
       setSaveMessage(null);
       setSaveError(null);
+      setAssistantMessages(
+        Array.isArray(selectedChamado.historico_assistente_admin)
+          ? selectedChamado.historico_assistente_admin
+          : []
+      );
+      setAssistantInput("");
+      setAssistantError(null);
     }
   }, [selectedChamado?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -220,6 +243,122 @@ export function AdminDashboard() {
       await navigator.clipboard.writeText(value);
       setCopiedField(label);
       setTimeout(() => setCopiedField(null), 2000);
+    } catch {
+      // noop
+    }
+  }
+
+  async function handleAskAssistant(
+    action: "gerar_inicial" | "perguntar",
+    customPrompt?: string
+  ) {
+    if (!selectedChamado || assistantStreaming) return;
+    const text =
+      action === "gerar_inicial"
+        ? "Gerar sugestão de resolução técnica para este chamado."
+        : (customPrompt ?? assistantInput).trim();
+
+    if (!text) return;
+
+    setAssistantError(null);
+    setAssistantStreaming(true);
+    if (action === "perguntar") setAssistantInput("");
+
+    const ticketId = selectedChamado.id;
+    const userMsg: ChatMessage = {
+      role: "user",
+      content: text,
+      timestamp: new Date().toISOString(),
+    };
+
+    const nextBase = [...assistantMessages, userMsg];
+    setAssistantMessages([...nextBase, { role: "model", content: "" }]);
+
+    try {
+      const res = await fetch(`/api/admin/chamados/${ticketId}/assistente`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          prompt: action === "perguntar" ? text : undefined,
+        }),
+      });
+
+      if (res.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Erro HTTP ${res.status}`);
+      }
+
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("Stream indisponível.");
+
+      const decoder = new TextDecoder();
+      let accumulated = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        accumulated += decoder.decode(value, { stream: true });
+        setAssistantMessages((prev) => {
+          const updated = [...prev];
+          updated[updated.length - 1] = {
+            role: "model",
+            content: accumulated,
+            timestamp: new Date().toISOString(),
+          };
+          return updated;
+        });
+      }
+
+      // Atualiza o histórico salvo no estado local da lista de chamados
+      const finalHistory: ChatMessage[] = [
+        ...nextBase,
+        {
+          role: "model",
+          content: accumulated.trim(),
+          timestamp: new Date().toISOString(),
+        },
+      ];
+      setChamados((prev) =>
+        prev.map((c) =>
+          c.id === ticketId
+            ? { ...c, historico_assistente_admin: finalHistory }
+            : c
+        )
+      );
+    } catch (err) {
+      setAssistantError(
+        err instanceof Error
+          ? err.message
+          : "Erro ao consultar o assistente interno."
+      );
+      setAssistantMessages(assistantMessages);
+    } finally {
+      setAssistantStreaming(false);
+    }
+  }
+
+  async function handleClearAssistant() {
+    if (!selectedChamado || assistantStreaming) return;
+    const ticketId = selectedChamado.id;
+    try {
+      const res = await fetch(`/api/admin/chamados/${ticketId}/assistente`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        setAssistantMessages([]);
+        setAssistantError(null);
+        setChamados((prev) =>
+          prev.map((c) =>
+            c.id === ticketId ? { ...c, historico_assistente_admin: [] } : c
+          )
+        );
+      }
     } catch {
       // noop
     }
@@ -578,6 +717,169 @@ export function AdminDashboard() {
                 <p className="mt-2 text-sm text-slate-800 leading-relaxed whitespace-pre-line">
                   {selectedChamado.resumo_ia}
                 </p>
+              </div>
+
+              {/* Assistente Interno de Resolução N2 (Copiloto da Equipe Senasp) */}
+              <div className="rounded-xl border-2 border-indigo-200 bg-indigo-50/40 p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-gov-navy flex items-center gap-2">
+                      <Wrench className="h-4 w-4 text-indigo-600" />
+                      Sugestão de Resolução — Copiloto Interno N2
+                      <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-800">
+                        Uso interno · salvo no chamado
+                      </span>
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Orientação técnica para o atendente da Senasp (CAD
+                      Configurações, Kong/Barramento, IP, Certificado/mTLS).
+                      Não é visível ao órgão.
+                    </p>
+                  </div>
+
+                  {assistantMessages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearAssistant}
+                      disabled={assistantStreaming}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 transition"
+                      title="Limpar e gerar uma nova análise"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reiniciar análise
+                    </button>
+                  )}
+                </div>
+
+                {assistantMessages.length === 0 ? (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-dashed border-indigo-300 bg-white/80 p-4">
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Clique ao lado para que a IA analise o histórico completo
+                      deste chamado e sugira um{" "}
+                      <strong>checklist passo a passo de resolução</strong> para
+                      a equipe Senasp.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => handleAskAssistant("gerar_inicial")}
+                      disabled={assistantStreaming}
+                      className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50 transition"
+                    >
+                      {assistantStreaming ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Analisando chamado...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-4 w-4" />
+                          Gerar Sugestão de Resolução
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="space-y-3 max-h-[420px] overflow-y-auto rounded-xl border border-indigo-100 bg-white p-3.5">
+                      {assistantMessages.map((msg, idx) => {
+                        const isAnalyst = msg.role === "user";
+                        return (
+                          <div
+                            key={idx}
+                            className={`flex items-start gap-2.5 ${
+                              isAnalyst ? "flex-row-reverse" : ""
+                            }`}
+                          >
+                            <div
+                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${
+                                isAnalyst
+                                  ? "bg-indigo-600 text-white"
+                                  : "bg-gov-navy text-gov-yellow"
+                              }`}
+                            >
+                              {isAnalyst ? (
+                                <User className="h-3.5 w-3.5" />
+                              ) : (
+                                <Bot className="h-3.5 w-3.5" />
+                              )}
+                            </div>
+                            <div
+                              className={`max-w-[88%] rounded-xl px-3.5 py-2.5 text-xs ${
+                                isAnalyst
+                                  ? "bg-indigo-600 text-white"
+                                  : "bg-slate-50 border border-slate-200 text-slate-800"
+                              }`}
+                            >
+                              {isAnalyst ? (
+                                <p className="whitespace-pre-wrap break-words leading-relaxed">
+                                  {msg.content}
+                                </p>
+                              ) : msg.content ? (
+                                <MarkdownMessage content={msg.content} />
+                              ) : (
+                                <div className="flex items-center gap-2 text-xs text-slate-500 py-1">
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                                  Elaborando orientação técnica N2...
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Atalhos rápidos para o atendente aprofundar */}
+                    <div className="flex flex-wrap gap-1.5">
+                      {ADMIN_COPILOT_CHIPS.map((chip) => (
+                        <button
+                          key={chip}
+                          type="button"
+                          disabled={assistantStreaming}
+                          onClick={() => handleAskAssistant("perguntar", chip)}
+                          className="rounded-full border border-indigo-200 bg-white px-3 py-1 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 transition"
+                        >
+                          {chip}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Campo para pedir mais detalhes à IA */}
+                    <div className="flex items-end gap-2">
+                      <textarea
+                        rows={2}
+                        value={assistantInput}
+                        onChange={(e) => setAssistantInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            handleAskAssistant("perguntar");
+                          }
+                        }}
+                        placeholder="Peça mais detalhes à IA sobre esta resolução (ex.: como conferir o vínculo no CAD Configurações, o que procurar no Kong...) — Enter envia"
+                        className="flex-1 resize-none rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleAskAssistant("perguntar")}
+                        disabled={assistantStreaming || !assistantInput.trim()}
+                        className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 transition"
+                      >
+                        {assistantStreaming ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Send className="h-3.5 w-3.5" />
+                        )}
+                        Perguntar
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {assistantError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    {assistantError}
+                  </div>
+                )}
               </div>
 
               {/* Formulário de Resposta Oficial e Status */}
