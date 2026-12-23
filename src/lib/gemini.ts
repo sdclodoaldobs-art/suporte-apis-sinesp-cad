@@ -6,32 +6,42 @@ import type { ChatMessage } from "@/types/chamado";
 export const DEFAULT_GEMINI_MODELS = [
   ...(process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL.trim()] : []),
   "gemini-flash-latest",
-  "gemini-3.8-flash",
-  "gemini-3.7-flash",
+  "gemini-flash-lite-latest",
   "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
   "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
 ];
 
 let cachedWorkingModel: string | null = null;
 
-function isModelNotFoundError(err: unknown): boolean {
+function isRetryableModelError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const status = (err as { status?: number }).status;
   const msg = err instanceof Error ? err.message : String(err);
   return (
     status === 404 ||
+    status === 503 ||
+    status === 429 ||
+    status === 500 ||
     msg.includes("404") ||
+    msg.includes("503") ||
+    msg.includes("429") ||
     msg.includes("NOT_FOUND") ||
+    msg.includes("UNAVAILABLE") ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.toLowerCase().includes("overloaded") ||
     msg.toLowerCase().includes("not found")
   );
 }
 
 /**
- * Descobre dinamicamente um modelo Flash disponível na chave do usuário caso
- * todos os nomes padrão retornem 404.
+ * Descobre dinamicamente os modelos Gemini disponíveis na chave do usuário caso
+ * os nomes padrão estejam indisponíveis (404/503/429).
  */
-async function discoverAvailableFlashModel(ai: GoogleGenAI): Promise<string | null> {
+async function discoverAvailableFlashModels(ai: GoogleGenAI): Promise<string[]> {
   try {
     const pager = await ai.models.list();
     const candidates: string[] = [];
@@ -40,18 +50,26 @@ async function discoverAvailableFlashModel(ai: GoogleGenAI): Promise<string | nu
       const methods = m.supportedActions || [];
       const supportsGen =
         methods.length === 0 || methods.includes("generateContent");
-      if (name && supportsGen && name.toLowerCase().includes("gemini")) {
+      if (
+        name &&
+        supportsGen &&
+        name.toLowerCase().includes("gemini") &&
+        !name.toLowerCase().includes("embedding") &&
+        !name.toLowerCase().includes("tts") &&
+        !name.toLowerCase().includes("image")
+      ) {
         candidates.push(name);
       }
     }
-    const flash =
-      candidates.find((n) => n.includes("flash") && !n.includes("lite")) ||
-      candidates.find((n) => n.includes("flash")) ||
-      candidates[0];
-    return flash || null;
+    // Prioriza modelos flash
+    return candidates.sort((a, b) => {
+      const aFlash = a.includes("flash") ? 0 : 1;
+      const bFlash = b.includes("flash") ? 0 : 1;
+      return aFlash - bFlash;
+    });
   } catch (err) {
     console.error("Erro ao listar modelos Gemini:", err);
-    return null;
+    return [];
   }
 }
 
@@ -80,8 +98,9 @@ export async function generateChatStreamWithFallback(
       return stream;
     } catch (err) {
       lastError = err;
-      if (isModelNotFoundError(err)) {
-        console.warn(`Modelo ${model} retornou 404, tentando próximo...`);
+      if (isRetryableModelError(err)) {
+        if (cachedWorkingModel === model) cachedWorkingModel = null;
+        console.warn(`Modelo ${model} indisponível, tentando próximo...`);
         continue;
       }
       throw err;
@@ -89,21 +108,28 @@ export async function generateChatStreamWithFallback(
   }
 
   // Última tentativa: descoberta automática na conta
-  const discovered = await discoverAvailableFlashModel(ai);
-  if (discovered && !modelsToTry.includes(discovered)) {
-    const stream = await ai.models.generateContentStream({
-      model: discovered,
-      contents,
-      config: {
-        systemInstruction,
-        temperature: 0.25,
-      },
-    });
-    cachedWorkingModel = discovered;
-    return stream;
+  const discovered = await discoverAvailableFlashModels(ai);
+  for (const model of discovered) {
+    if (modelsToTry.includes(model)) continue;
+    try {
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents,
+        config: {
+          systemInstruction,
+          temperature: 0.25,
+        },
+      });
+      cachedWorkingModel = model;
+      return stream;
+    } catch (err) {
+      lastError = err;
+      if (isRetryableModelError(err)) continue;
+      throw err;
+    }
   }
 
-  throw lastError || new Error("Nenhum modelo Gemini disponível para esta chave.");
+  throw lastError || new Error("Nenhum modelo Gemini disponível no momento.");
 }
 
 let cachedKnowledgeBase: string | null = null;
@@ -228,7 +254,7 @@ ${transcricao}`;
           return text;
         }
       } catch (err) {
-        if (isModelNotFoundError(err)) continue;
+        if (isRetryableModelError(err)) continue;
         throw err;
       }
     }
