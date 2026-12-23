@@ -5,13 +5,8 @@ import type { ChatMessage } from "@/types/chamado";
 
 export const DEFAULT_GEMINI_MODELS = [
   ...(process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL.trim()] : []),
-  "gemini-flash-latest",
   "gemini-flash-lite-latest",
-  "gemini-3.5-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
+  "gemini-flash-latest",
   "gemini-2.0-flash",
 ];
 
@@ -32,45 +27,28 @@ function isRetryableModelError(err: unknown): boolean {
     msg.includes("NOT_FOUND") ||
     msg.includes("UNAVAILABLE") ||
     msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.toLowerCase().includes("timeout") ||
     msg.toLowerCase().includes("overloaded") ||
     msg.toLowerCase().includes("not found")
   );
 }
 
-/**
- * Descobre dinamicamente os modelos Gemini disponíveis na chave do usuário caso
- * os nomes padrão estejam indisponíveis (404/503/429).
- */
-async function discoverAvailableFlashModels(ai: GoogleGenAI): Promise<string[]> {
-  try {
-    const pager = await ai.models.list();
-    const candidates: string[] = [];
-    for await (const m of pager) {
-      const name = (m.name || "").replace(/^models\//, "");
-      const methods = m.supportedActions || [];
-      const supportsGen =
-        methods.length === 0 || methods.includes("generateContent");
-      if (
-        name &&
-        supportsGen &&
-        name.toLowerCase().includes("gemini") &&
-        !name.toLowerCase().includes("embedding") &&
-        !name.toLowerCase().includes("tts") &&
-        !name.toLowerCase().includes("image")
-      ) {
-        candidates.push(name);
-      }
-    }
-    // Prioriza modelos flash
-    return candidates.sort((a, b) => {
-      const aFlash = a.includes("flash") ? 0 : 1;
-      const bFlash = b.includes("flash") ? 0 : 1;
-      return aFlash - bFlash;
-    });
-  } catch (err) {
-    console.error("Erro ao listar modelos Gemini:", err);
-    return [];
-  }
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`Timeout (${ms}ms) ao chamar ${label}`)),
+      ms
+    );
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
 }
 
 export async function generateChatStreamWithFallback(
@@ -86,45 +64,28 @@ export async function generateChatStreamWithFallback(
 
   for (const model of modelsToTry) {
     try {
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          temperature: 0.25,
-        },
-      });
+      const stream = await withTimeout(
+        ai.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            systemInstruction,
+            temperature: 0.25,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        }),
+        14000,
+        model
+      );
       cachedWorkingModel = model;
       return stream;
     } catch (err) {
       lastError = err;
       if (isRetryableModelError(err)) {
         if (cachedWorkingModel === model) cachedWorkingModel = null;
-        console.warn(`Modelo ${model} indisponível, tentando próximo...`);
+        console.warn(`Modelo ${model} falhou (${err instanceof Error ? err.message : err}), tentando próximo...`);
         continue;
       }
-      throw err;
-    }
-  }
-
-  // Última tentativa: descoberta automática na conta
-  const discovered = await discoverAvailableFlashModels(ai);
-  for (const model of discovered) {
-    if (modelsToTry.includes(model)) continue;
-    try {
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          temperature: 0.25,
-        },
-      });
-      cachedWorkingModel = model;
-      return stream;
-    } catch (err) {
-      lastError = err;
-      if (isRetryableModelError(err)) continue;
       throw err;
     }
   }
@@ -240,14 +201,19 @@ ${transcricao}`;
 
     for (const model of modelsToTry) {
       try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            temperature: 0.2,
-            maxOutputTokens: 300,
-          },
-        });
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              temperature: 0.2,
+              maxOutputTokens: 300,
+              thinkingConfig: { thinkingBudget: 0 },
+            },
+          }),
+          10000,
+          model
+        );
         const text = response.text?.trim();
         if (text) {
           cachedWorkingModel = model;
