@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import {
   buildSystemInstruction,
-  GEMINI_MODEL,
+  generateChatStreamWithFallback,
   getGeminiClient,
 } from "@/lib/gemini";
 import type { ChatMessage } from "@/types/chamado";
@@ -47,14 +47,11 @@ export async function POST(req: NextRequest) {
     const ai = getGeminiClient();
     const systemInstruction = buildSystemInstruction();
 
-    const streamResult = await ai.models.generateContentStream({
-      model: GEMINI_MODEL,
-      contents: messages,
-      config: {
-        systemInstruction,
-        temperature: 0.25,
-      },
-    });
+    const streamResult = await generateChatStreamWithFallback(
+      ai,
+      messages,
+      systemInstruction
+    );
 
     const encoder = new TextEncoder();
 

@@ -3,7 +3,108 @@ import path from "path";
 import { GoogleGenAI } from "@google/genai";
 import type { ChatMessage } from "@/types/chamado";
 
-export const GEMINI_MODEL = "gemini-2.5-flash";
+export const DEFAULT_GEMINI_MODELS = [
+  ...(process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL.trim()] : []),
+  "gemini-flash-latest",
+  "gemini-3.8-flash",
+  "gemini-3.7-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
+];
+
+let cachedWorkingModel: string | null = null;
+
+function isModelNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const status = (err as { status?: number }).status;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    status === 404 ||
+    msg.includes("404") ||
+    msg.includes("NOT_FOUND") ||
+    msg.toLowerCase().includes("not found")
+  );
+}
+
+/**
+ * Descobre dinamicamente um modelo Flash disponível na chave do usuário caso
+ * todos os nomes padrão retornem 404.
+ */
+async function discoverAvailableFlashModel(ai: GoogleGenAI): Promise<string | null> {
+  try {
+    const pager = await ai.models.list();
+    const candidates: string[] = [];
+    for await (const m of pager) {
+      const name = (m.name || "").replace(/^models\//, "");
+      const methods = m.supportedActions || [];
+      const supportsGen =
+        methods.length === 0 || methods.includes("generateContent");
+      if (name && supportsGen && name.toLowerCase().includes("gemini")) {
+        candidates.push(name);
+      }
+    }
+    const flash =
+      candidates.find((n) => n.includes("flash") && !n.includes("lite")) ||
+      candidates.find((n) => n.includes("flash")) ||
+      candidates[0];
+    return flash || null;
+  } catch (err) {
+    console.error("Erro ao listar modelos Gemini:", err);
+    return null;
+  }
+}
+
+export async function generateChatStreamWithFallback(
+  ai: GoogleGenAI,
+  contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>,
+  systemInstruction: string
+) {
+  const modelsToTry = cachedWorkingModel
+    ? [cachedWorkingModel, ...DEFAULT_GEMINI_MODELS.filter((m) => m !== cachedWorkingModel)]
+    : DEFAULT_GEMINI_MODELS;
+
+  let lastError: unknown = null;
+
+  for (const model of modelsToTry) {
+    try {
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents,
+        config: {
+          systemInstruction,
+          temperature: 0.25,
+        },
+      });
+      cachedWorkingModel = model;
+      return stream;
+    } catch (err) {
+      lastError = err;
+      if (isModelNotFoundError(err)) {
+        console.warn(`Modelo ${model} retornou 404, tentando próximo...`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  // Última tentativa: descoberta automática na conta
+  const discovered = await discoverAvailableFlashModel(ai);
+  if (discovered && !modelsToTry.includes(discovered)) {
+    const stream = await ai.models.generateContentStream({
+      model: discovered,
+      contents,
+      config: {
+        systemInstruction,
+        temperature: 0.25,
+      },
+    });
+    cachedWorkingModel = discovered;
+    return stream;
+  }
+
+  throw lastError || new Error("Nenhum modelo Gemini disponível para esta chave.");
+}
 
 let cachedKnowledgeBase: string | null = null;
 
@@ -107,17 +208,30 @@ x-kong-request-id: ${contexto.kongRequestId || "Não informado"}
 CONVERSA:
 ${transcricao}`;
 
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: prompt,
-      config: {
-        temperature: 0.2,
-        maxOutputTokens: 300,
-      },
-    });
+    const modelsToTry = cachedWorkingModel
+      ? [cachedWorkingModel, ...DEFAULT_GEMINI_MODELS.filter((m) => m !== cachedWorkingModel)]
+      : DEFAULT_GEMINI_MODELS;
 
-    const text = response.text?.trim();
-    if (text) return text;
+    for (const model of modelsToTry) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            temperature: 0.2,
+            maxOutputTokens: 300,
+          },
+        });
+        const text = response.text?.trim();
+        if (text) {
+          cachedWorkingModel = model;
+          return text;
+        }
+      } catch (err) {
+        if (isModelNotFoundError(err)) continue;
+        throw err;
+      }
+    }
   } catch (err) {
     console.error("Erro ao gerar resumo com Gemini:", err);
   }
