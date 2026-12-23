@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { gerarResumoChamado } from "@/lib/gemini";
 import { sanitizeMessages, sanitizeSensitiveText } from "@/lib/sanitize";
 import { getSupabaseAdmin } from "@/lib/supabase";
+import { notificarTelegramNovoChamado } from "@/lib/telegram";
 import type { ChamadoAmbiente, ChatMessage } from "@/types/chamado";
 
 export const runtime = "nodejs";
@@ -119,6 +120,18 @@ export async function POST(req: NextRequest) {
         { status: 500 }
       );
     }
+
+    // Notifica o Bot do Telegram da equipe Senasp (sem bloquear o retorno em caso de falha)
+    await notificarTelegramNovoChamado({
+      protocolo: inserted.protocolo,
+      nomeResponsavel,
+      orgaoUf,
+      email,
+      ambiente,
+      ipPublico,
+      kongRequestId,
+      resumoIa: inserted.resumo_ia,
+    });
 
     return Response.json(inserted, { status: 201 });
   } catch (err) {
