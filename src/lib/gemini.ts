@@ -71,7 +71,6 @@ export async function generateChatStreamWithFallback(
           config: {
             systemInstruction,
             temperature: 0.25,
-            thinkingConfig: { thinkingBudget: 0 },
           },
         }),
         14000,
@@ -208,7 +207,6 @@ ${transcricao}`;
             config: {
               temperature: 0.2,
               maxOutputTokens: 300,
-              thinkingConfig: { thinkingBudget: 0 },
             },
           }),
           10000,
