@@ -95,6 +95,13 @@ export function AdminDashboard() {
   const [assistantStreaming, setAssistantStreaming] = useState(false);
   const [assistantError, setAssistantError] = useState<string | null>(null);
 
+  // Teste rápido de notificação Telegram
+  const [testingTelegram, setTestingTelegram] = useState(false);
+  const [telegramFeedback, setTelegramFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
   const selectedChamado =
     chamados.find((c) => c.id === selectedId) || chamados[0] || null;
 
@@ -193,6 +200,30 @@ export function AdminDashboard() {
     setAuthenticated(false);
     setChamados([]);
     setSelectedId(null);
+  }
+
+  async function handleTestTelegram() {
+    setTestingTelegram(true);
+    setTelegramFeedback(null);
+    try {
+      const res = await fetch("/api/admin/telegram-test", { method: "POST" });
+      if (res.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+      const data = await res.json();
+      setTelegramFeedback({
+        ok: Boolean(data?.ok),
+        message: data?.message || "Erro ao testar Telegram.",
+      });
+    } catch {
+      setTelegramFeedback({
+        ok: false,
+        message: "Erro de comunicação ao testar Telegram.",
+      });
+    } finally {
+      setTestingTelegram(false);
+    }
   }
 
   async function handleSaveUpdate(e: React.FormEvent) {
@@ -465,6 +496,20 @@ export function AdminDashboard() {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleTestTelegram}
+              disabled={testingTelegram}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/35 disabled:opacity-50 transition"
+              title="Enviar mensagem de teste para o grupo/bot do Telegram"
+            >
+              {testingTelegram ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              Testar Telegram
+            </button>
             <Link
               href="/"
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/15 transition"
@@ -483,6 +528,29 @@ export function AdminDashboard() {
           </div>
         </div>
       </header>
+
+      {telegramFeedback && (
+        <div
+          className={`border-b px-4 py-2 text-xs ${
+            telegramFeedback.ok
+              ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+              : "border-red-200 bg-red-50 text-red-800"
+          }`}
+        >
+          <div className="mx-auto flex max-w-7xl items-center justify-between gap-2">
+            <span>
+              <strong>Telegram:</strong> {telegramFeedback.message}
+            </span>
+            <button
+              type="button"
+              onClick={() => setTelegramFeedback(null)}
+              className="font-semibold underline"
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Filtros e Busca */}
       <div className="border-b border-slate-200 bg-white">

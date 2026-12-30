@@ -7,8 +7,15 @@ export const DEFAULT_GEMINI_MODELS = [
   ...(process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL.trim()] : []),
   "gemini-flash-lite-latest",
   "gemini-flash-latest",
-  "gemini-2.0-flash",
 ];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getModelTimeoutMs(model: string): number {
+  return model.includes("lite") ? 18000 : 25000;
+}
 
 let cachedWorkingModel: string | null = null;
 
@@ -63,29 +70,39 @@ export async function generateChatStreamWithFallback(
   let lastError: unknown = null;
 
   for (const model of modelsToTry) {
-    try {
-      const stream = await withTimeout(
-        ai.models.generateContentStream({
-          model,
-          contents,
-          config: {
-            systemInstruction,
-            temperature: 0.25,
-          },
-        }),
-        14000,
-        model
-      );
-      cachedWorkingModel = model;
-      return stream;
-    } catch (err) {
-      lastError = err;
-      if (isRetryableModelError(err)) {
-        if (cachedWorkingModel === model) cachedWorkingModel = null;
-        console.warn(`Modelo ${model} falhou (${err instanceof Error ? err.message : err}), tentando próximo...`);
-        continue;
+    // Tenta até 2 vezes o modelo lite em caso de sobrecarga 503 momentânea
+    const maxAttempts = model.includes("lite") ? 2 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const stream = await withTimeout(
+          ai.models.generateContentStream({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+              temperature: 0.25,
+            },
+          }),
+          getModelTimeoutMs(model),
+          model
+        );
+        cachedWorkingModel = model;
+        return stream;
+      } catch (err) {
+        lastError = err;
+        if (isRetryableModelError(err)) {
+          if (cachedWorkingModel === model) cachedWorkingModel = null;
+          console.warn(
+            `Modelo ${model} (tentativa ${attempt}/${maxAttempts}) falhou (${err instanceof Error ? err.message : err})`
+          );
+          if (attempt < maxAttempts) {
+            await sleep(1500);
+            continue;
+          }
+          break;
+        }
+        throw err;
       }
-      throw err;
     }
   }
 
